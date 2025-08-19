@@ -1,12 +1,10 @@
 # Name Mangling
 
-Here we propose a new mangling scheme for OCaml that addresses the current system's shortcomings while providing flexibility to cover future language features. The new scheme offers several advantages over the existing one, which has developed over time and has known deficiencies.
+This RFC proposes a new mangling scheme for OCaml that addresses the current system's shortcomings while providing flexibility to cover future language features. The new scheme offers several advantages over the existing one, which has developed over time and has known deficiencies.
 
-Name mangling is the process by which the OCaml compiler generates symbol names for OCaml language constructs. The format of these symbols is important for debuggers, performance, and observability tools, to uniquely identify the source function for a symbol and to do so without needing access to the original source code.
+Name mangling describes how the OCaml compiler generates symbol names for OCaml language constructs. The format of these symbols is important for debuggers, performance, and observability tools, to uniquely identify the source function for a symbol and to do so without needing access to the original source code. Linkers also need to process these symbols, but mainly care about the format not including reserved character, symbol names being unique, and processing the symbols is efficient  (i.e. should not be too long and with minimal repetition).
 
-Linkers also need to process these symbols, but mainly care about the format not including reserved character, symbol names being unique, and processing the symbols is efficient  (i.e. should not be too long and with minimal repetition).
-
-The existing name mangling scheme (present in OCaml 4.14 and 5.*) produces names of the form `camlModule.name_NNN` where camlModule is the OCaml module, name is the function name appended with a unique number assigned by the compiler. OCaml 5.3 uses a dot `.` as the separator and 5.4 will use `$`.
+The existing name mangling scheme (present in OCaml 4.14 and 5.*) produces names of the form `camlModule.name_NNN` where camlModule is the OCaml module, name is the function name appended with a unique number assigned by the compiler. OCaml 5.3 uses a dot `.` as the separator on Linux and 5.4 will use `$` for macOS and Windows.
 
 This scheme has the following drawbacks:
 
@@ -43,7 +41,7 @@ There are existing well defined schemes for other languages:
  * [D lang](https://dlang.org/spec/abi.html#name_mangling)
  * [Swift](https://github.com/apple/swift/blob/main/docs/ABI/Mangling.rst)
 
-We have taken inspiration from these designs when designing into the OCaml name mangling scheme.
+We have taken inspiration from these designs when designing the name mangling scheme.
 
 ## Proposed Design
 
@@ -71,7 +69,7 @@ The new mangling format uses a run-length encoding for symbols and has the follo
 
 A mangled symbol starts with the two characters `_O` which is a prefix to identify the symbol as an OCaml symbol. (Avoids existing documented prefixes C++ _Z, Rust _R, D Lang _D, Swift _S) Following this is a `path` which encodes the path to an entity. When demangled the prefix should be dropped and the symbol displayed as the `path`.
 
-__Consider using _C for CAML__ Alternatively we could maintain `_caml` as a prefix and run-length encode the remaining path. What is in a prefix anyway? The main downside is extra space used for 5 characters vs 2, which will add for larger programs.
+__Consider using _C for CAML__ Alternatively we could maintain `_caml` as a prefix and run-length encode the remaining path. What is in a prefix anyway? The main downside is extra space used for 5 characters vs 2, which will add for larger programs and the difficulty in identifying both the old scheme and new scheme in tools like `perf`.
 
 ### Symbol Path
 
@@ -83,43 +81,47 @@ A path represents an OCaml path to some entity. In addition to the usual OCaml p
 
 | Tag | Rule         | Description                                                                   |
 |:----|:-------------|:------------------------------------------------------------------------------|
-| `M` | module-path  | Identifies a module or function within a module.                              |
-| `C` | closure-path | A path representing an optionally named entity e.g. Closure, Anonymous module |
+| `N` | module-path  | Identifies a module or function within a module.                              |
+| `A` | closure-path | A path representing an optionally named entity e.g. Closure, Anonymous module |
 
 
 #### Path: Module path
 
-    module-path -> `M` identifier
+    module-path -> `M` identifier suffix
 
 Identifies a named Module or Function within a Module. Generalises to Functors as all modules including Functors inhabit the same namespace.
 
 #### Path: Closure path
 
-    closure-path -> `C` identifier
+    closure-path -> `C` identifier suffix
 
 Identifies an unnamed entity like a closure or an anonymous module.
 
 ### Identifier
 
-    identifier -> disambiguator _opt_ undisambiguated-identifier
-    disambiguator -> s base-62-number
-    undisambiguated-identifier -> `u` _opt_ decimal-number `_` _opt_ bytes
-    bytes -> {UTF-8 bytes}
+    identifier -> `u` decimal-number bytes
+               | decimal-number bytes
+    bytes -> [0-9A-Za-z_]
 
-An identifier is a named label used by a path to refer to an entity. It consists of an optional _disambiguator_ followed by an _undisambiguated-identifier_.
+An identifier is a named label used by a path to refer to an entity. If the symbol is already in the output set `[0-9A-Za-z_]` simply prefix it with its length in decimal (Note that symbols cannot start with a digit). Otherwise, if the symbol needs escaping the symbol is encoded as the concatenation of:
+ * 'u' (by similarity with Rust v0 mangling scheme; another character could be used)
+ * the length of the string of that follows
+ * the encoding of all the non-raw bytes of the symbol
+ * '_'
+ * all the raw bytes of the symbol
 
-We need to identify unnamed entities accurately?
+where the encoding of the non-raw bytes is done as follows:
 
-__Needs further details__ Missing discussion of disambiguation and UTF-8 support.
+ * for all sequence of consecutive non-raw bytes, count after how many raw bytes they appear (from the last non-raw byte or the beginning of the string for the first non-raw byte)
+ * encode that count of raw bytes as a base-26 integer using [A-Z]
+ * encode the non-raw bytes as hex digits using [0-9a-f]
 
-How does escaping work for special characters e.g. `>>=` or extended indexing operations `let ( .%{} ) = ..`.
-Currently occurs in `emitaux.ml` when transforming from Linear to Machine code.
+### Suffix
 
-### Escaping Identifiers
+    suffix -> `_` decimal _opt_ location
+    location -> `_` decimal `_` decimal
 
-Some environments are restricted to ASCII alphanumerics and underscore character, OCaml identifiers that do not fit within this scheme are encoded using a modified version of `Punycode` for UTF-8 identfiers or using URL escape codes.
-
-Standard Punycode generates strings of the form `([[:ascii:]]+-)?[[:alnum:]]+` which is modified to use `_` instead of `-`. _Why?_ This is problematic because of the `-` character, which is not in the supported character set; Punycode uses it to separate the ASCII part (if it exists), from the base-36 encoding of the non-ASCII characters.
+A suffix represents the generated lambda number plus optional location information. The location information is intended to precisely identify unnamed entities using line and column number.
 
 ### Vendor-specific suffix
 
@@ -139,9 +141,9 @@ module Foo = struct
 end
 ```
 
-has the source path `Foo.bar` and would produce `_OM3Foo3bar` as the mangling of that path. Why this format with numbers embedded in it? It is a run-length encoding, similar to what Rust or Itanium C++ ABI uses for identifiers. The scheme has the nice property that it does not need termination tokens for identifiers (which are problematic with our limited character set).
+has the source path `Foo.bar` and would produce `_OM3Foo3bar_345` as the mangling of that path. Why this format with numbers embedded in it? It is a run-length encoding, similar to what Rust or Itanium C++ ABI uses for identifiers. The scheme has the nice property that it does not need termination tokens for identifiers (which are problematic with our limited character set).
 
-Modules can include other modules which follows the same path naming. `Test.Foo.bar` would give `_OM4Test3Foo3bar` the final section is the function with names following module naming rules e.g. Capital letters for modules and lower case for functions. OCaml requires that module names being with Uppercase letter and functions start with lower case.
+Modules can include other modules which follows the same path naming. `Test.Foo.bar` would give `_OM4Test3Foo3bar_345` the final section is the function with names following module naming rules e.g. Capital letters for modules and lower case for functions. OCaml requires that module names being with Uppercase letter and functions start with lower case.
 
 What about module _include_ ? __QUESTION__
 
@@ -158,9 +160,9 @@ let main () =
     y 4
 ```
 
-The function `Cli.main` would have symbol `_OM3Cli4main` as described before using a `module_path`.
+The function `Cli.main` would have symbol `_OM3Cli4main_123` as described before using a `module_path`.
 
-Closures get their own "namespace" using a `closure_path` which encodes lambda and line numbers into the identifiers. For the first closure `_OC3Cli4main_2_12_394` identifies the name as closure with `C`, appends `_lineno_column` for the source location of the function, and appends `_lambda` number generated by the compiler. The second closure would get ``_OC3Cli4main_3_12_395` identifying it's source location plus the generated lambda number.
+Closures get their own "namespace" using a `closure_path` which encodes lambda and line numbers into the identifiers. For the first closure `_OC3Cli4main_394_2_12` identifies the name as closure with `C`, appends `_lambda` number generated by the compiler, and appends `_lineno_column` for the source location of the function. The second closure would get ``_OC3Cli4main_395_3_12` identifying it's source location plus the generated lambda number.
 
 Disambiguation of closures on the same source line is via their column positions. No two closures will have the exact same source position. __How about for macros?__
 
@@ -168,13 +170,13 @@ For an example where there might be ambiguity source line numbers provide enough
 
 ``` ocaml
 (* cli.ml *)
-let foo () =  (* _OM3Cli3foo *)
-  let bar () = ... in (* _OC3Cli3foo_2_12_333 *)
+let foo () =  (* _OM3Cli3foo_656 *)
+  let bar () = ... in (* _OC3Cli3foo_333_2_12 *)
   ...
 
 module Handlers = struct
-  let foo () = (* _OM3Cli8Handlers3foo *)
-    let bar () = ... in (* _OC3Cli8Handlers3foo_6_12_334 *)
+  let foo () = (* _OM3Cli8Handlers3foo_890 *)
+    let bar () = ... in (* _OC3Cli8Handlers3foo_334_6_12 *)
     ...
 end
 ```
@@ -191,7 +193,9 @@ let _ =
    .... (* Do some more initialisation *)
 ```
 
-These sections of code should get distinct symbols based on the module and line number `_OC3Foo7_2_4_345` and `_OC3Foo8_13_4_346`. Note they are directly within a module scope rather than another function. Currently they get grouped together into the `Foo.entry` symbol as part of module initialisation. __Perhaps leave this example alone and solve using accurate CFI information__.
+These sections of code should get distinct symbols based on the module and line number `_OC3Foo_345_2_4` and `_OC3Foo_346_13_4`. Note they are directly within a module scope rather than another function. Currently they get grouped together into the `Foo.entry` symbol as part of module initialisation.
+__Perhaps leave this example alone and solve using accurate CFI information__.
+__What about let _ bindings in a module scope?__
 
 ### Modules and Functions: Awkward parts
 
@@ -216,8 +220,8 @@ let stringy =
   (module Y : COMPARABLE with type t = Y.t)
 ```
 
-We can indentify the stringy function as `_OM4Test7stringy` then the `equal` function within the anonymous module
-is `_OC4Test7stringy1Y5equal_11_6_456` where `456` is whatever number the compiler generated.
+We can indentify the stringy function as `_OM4Test7stringy_345` then the `equal` function within the anonymous module
+is `_OC4Test7stringy1Y5equal_456_11_6` where `456` is the compiler generated lambda number.
 
 As an argument to a functor
 
@@ -235,7 +239,7 @@ module Int_like = Make (struct
              end)
 ```
 
-The `compare_list` inside module `Make` gets `_OM4Make12compare_list` no difference to previous modules with functions. The `equal` within `Int_like` could get `_OC8Int_like5equal_9_15_456` encoding it as anonymous function.
+The `compare_list` inside module `Make` gets `_OM4Make12compare_list_345` no difference to previous modules with functions. The `equal` within `Int_like` could get `_OC8Int_like5equal_456_9_15` encoding it as anonymous function.
 
 __Is this ambiguous?__
 
@@ -245,7 +249,7 @@ and [extended indexing operators](https://ocaml.org/manual/5.3/indexops.html#sta
 ``` ocaml
 (* test.ml *)
 (* Binding ops we need to handle special characters?
-   Currently yields `_camlTest$let$$2a_366` *)
+   Currently yields `_camlTest.let$2a_366` *)
 let ( let* ) o f =
   match o with
   | None -> None
@@ -268,10 +272,10 @@ let dict =
     dict.%{"two"} <- 2 in
   dict
 ```
-For the binding operator `let*` would get percent escaped like so `_OM4Test6let%2a`with the length extended for the length of the escaped string.
+For the binding operator `let*` would get percent escaped like so `_OM4Testu7D2a_let`with the length extended for the length of the escaped string.
 
-`Dict.%{}` produces `_OM4Dict17%2e$25$7b$7d_388`
-`Dict.%{}<-` produces `_OM4Dict23%2e$25$7b$7d$3c$2d_388`
+`Dict.%{}` produces `_OM4Dictu8A257b7d_234`
+`Dict.%{}<-` produces `_OM4Dictu12A257b7d3c2d_388`
 
 Generalised opens desugar to anonymous modules.
 
@@ -286,8 +290,10 @@ module M = struct
 end
 ```
 
-The value `M.x` is a regular module path `_OM1M1x`the second redefinition is
-`_OC1M1x_4_10_456` identifying a closure-path.
+The value `M.x` is a regular module path `_OM1M1x_321` the second redefinition is
+`_OC1M1x_456_4_10` identifying a closure-path.
+
+__QUESTION__ What occurs when including another module?
 
 ### Functors
 
@@ -307,7 +313,7 @@ module Inty = Make (struct
 
 ```
 
-The function `compare_list` would have the symbol `_OM4Make12compare_list` as all modules including Functors inhabit the same namespace. The difference between Applicative and Generative functors is unimportant at this level.
+The function `compare_list` would have the symbol `_OM4Make12compare_list_456` as all modules including Functors inhabit the same namespace. The difference between Applicative and Generative functors is unimportant at this level.
 
 ``` ocaml
 
@@ -337,13 +343,9 @@ end
 (* Generative functors with state *)
 ```
 
-__QUESTION__ Alternatively we could introduce a new label to clearly identify this as a Functor at the symbol level?
-
 ### First Class Modules
 
-First Class Modules make use of regular let bindings to hold references
-e.g. `three` holds a reference and `let module M` unpacks one into a let binding solve
-it would get a symbol of `_OM4Test5three`.
+First Class Modules make use of regular let bindings to hold references and follow those rules.
 
 ``` ocaml
 (* test.ml *)
@@ -359,9 +361,12 @@ let print_first () =
       print_endline (string_of_int M.x)) numbers
 ```
 
+For example `let three` holds a reference and produces `_OM4Test5three_123`.
+Then `print_first` gets `_OM4Test11print_first_345` and the `let module M` unpacks the first-class module into a let binding `_OC4Test11print_first_345_9_6`.
 
 ### Objects
 
+Objects can be treated like anonymous modules.
 
 ``` ocaml
 (* object.ml *)
@@ -377,13 +382,17 @@ let minmax x y =
     else object method min = y method max = x end;;
 
 let _ =
-
   print_endline (string_of_int p#get_x)
 ```
 
-`let p` is a regular let binding `_OM6Object1p`
+In this example we need names for the methods on the object and the mutable state `x`.
+Currently this example produces `_camlObject$anon_fn_51` for `get_x` and `_camlObject$anon_fn_58` for `move`.
+
+The `let p` is a regular let binding so should produce `_OM6Object1p`. The two methods on the Object act as closures as they don't have an identifying module and should get `_OC5Object1p_245_4_6` and `_OC5Object1p_245_5_6` respectively. If `val mutable x` needs a name it should use the same closure naming `_OC5Object1p_245_3_6`.
 
 ### Classes
+
+Classes can be treated like named modules.
 
 ``` ocaml
 class point =
@@ -407,98 +416,18 @@ let _ =
   print_endline (string_of_int p#get_x)
 ```
 
+In this example we need names for the two methods in `point` which should get `_OM5point5get_x_245_4_6` and `_OM5point5get_x_245_6_6` respectively. If `val mutable x` needs a name it should use the same naming `_OM5point1x_244_3_6`.
+
 ### OO Inheritance
+What occurs for `inherit`? __QUESTION__
 
 Is there anything special to inheritance that we could / should pull from C++? __QUESTION__
 
-### Unicode Identifiers
-
-OCaml allows Latin1 identifers and could in future allow Unicode identifiers, but our character set is restricted to ASCII alphanumerics and `_`. In order to transcode the former to the latter, we use the same approach as Swift and Rust, which is: encode all non-ASCII identifiers via [Punycode](https://tools.ietf.org/html/rfc3492), a standardised and efficient encoding that keeps encoded strings in a rather human-readable format. So for example, the string
-
-    "Gödel, Escher, Bach"
-
-is encoded as
-
-    "Gdel_5qa, Escher, Bach"
-
-which, as opposed to something like Base64, still gives a pretty good idea of what the original string looked like.
-
-Each component of a name, i.e. anything starting with the number of bytes to read,  is encoded individually. Components encoded this way are augmented with a `u` prefix so demanglers know that the identifier needs further decoding. For example:
-
-``` ocaml
-module Gödel = struct
-    module Escher = struct
-        let bach () = ()
-    end
-end
-```
-
-``` ocaml
-_OMu8Gdel_5qa6Escher4bach
-   <-------->
-  Unicode component
-```
-
-
-The equivalent Rust encoding
-``` rust
-mod gödel {
-  mod escher {
-    fn bach() {}
-  }
-}
-```
-would be mangled as:
-
-``` ocaml
-
-_RNvNtNtC7mycrateu8gdel_5qa6escher4bach
-                 <-------->
-              Unicode component
-```
-
-### Symbol name compression
-
-Look at Rust symbol name compression. OCaml will have the same opportunity for reducing symbol size by removing common prefixes. TODO
-
-Consider Backref system https://doc.rust-lang.org/rustc/symbol-mangling/v0.html#backref
-Will this be a problem for OCaml? How deep will the module path be?
-For C++ and Rust the opportunity seems to be with encoding repeated types into identifiers.
-
-## Comments
+## Comments / Questions
 
 An explicit non-goal is keeping compatibility with the current name mangling scheme.
 
 See also https://github.com/ocaml/ocaml/pull/13050 which changes the existing name-mangling scheme in a minor way. This project is more far-reaching and would supersede that minor change. However, the discussion on that PR is informative as it touches on the obscure corners of OCaml name mangling ($xx being used for non-alphanumeric characters) and demanglers such as https://github.com/mstange/samply/blob/main/samply-symbols/src/demangle_ocaml.rs
-
-## Alternate Design
-
-__Extend current mangling__
-
-Given the current 5.4 name mangling scheme of `camlModule$name_NNN` that could be extended provide anonymous function and module support.
-
-| OCaml Source              | Mangled                        |
-|:--------------------------|:-------------------------------|
-| Stdlib.Sys.set_signal_323 | camlStdlib__Sys$set_signal_323 |
-| Cmdliner_base.some'_988   | camlCmdliner_base$some$27_988  |
-
-Note, the module namespace is flattened so nested modules get prefixed with their surrounding module.
-
-
-Consider the symbol names generated from this piece of OCaml code:
-``` ocaml
-(* cli.ml *)
-let main () =
-    let x = (fun a -> a + 1) in
-    let y = (fun b -> b + 2) in
-    ignore (x 3);
-    y 4
-```
-
-`camlTest_mangling$main_274` for the main function and nothing for the functions bound to `x` and `y`.
-
-
-## Questions
 
 Looking at Rust, it supports linking multiple crates with the same name, by adding the crate name into the mangled name for a symbol and presumably carrying the crate / symbol association through into the linker stage. While OCaml does not since we don't currently model packages (whatever those are) inside the compiler and all symbols inhabit a common namespace. Do we want to allow space for this?
 
